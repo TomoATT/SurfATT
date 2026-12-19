@@ -349,7 +349,7 @@ void Decomposer::prepare_expanded_field(real_t* arr) {
 
 }
 
-Tensor3r Decomposer::collect_data(real_t* buf_loc) {
+Tensor3r Decomposer::collect_data(const real_t* buf_loc) {
     auto& mpi = Parallel::mpi();
 
     Tensor3r buf_all;

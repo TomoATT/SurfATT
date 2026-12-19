@@ -80,6 +80,15 @@ Inversion::Inversion() {
                 gradient_[p] = Tensor3r(dcp.loc_nx(), dcp.loc_ny(), ngrid_k);
             }
         }
+        if (IP.postproc().is_kden) {
+            kden_.assign(NPARAMS, Tensor3r());
+            for (int p = 0; p < NPARAMS; ++p) {
+                if (is_active_param[p]) {
+                    kden_[p] = Tensor3r(dcp.loc_nx(), dcp.loc_ny(), ngrid_k);
+                    kden_[p].setZero();
+                }
+            }
+        }
         if (IP.inversion().optim_method == OPTIM_LBFGS) {
             ker_curr_.assign(NPARAMS, Tensor3r());
             ker_prev_.assign(NPARAMS, Tensor3r());
@@ -241,6 +250,22 @@ void Inversion::run_inversion() {
     write_src_rec_fwd();
 }
 
+// Zero everything run_forward_adjoint() accumulates into: gradient_, kden_
+// (kernel density preconditioning) and ker_curr_ (L-BFGS raw kernel).
+// Call before every fresh forward+adjoint run.
+void Inversion::reset_gradient_accumulators() {
+    auto& IP = InputParams::IP();
+    const bool is_lbfgs = IP.inversion().optim_method == OPTIM_LBFGS;
+    const bool is_kden  = IP.postproc().is_kden;
+
+    for (int p = 0; p < NPARAMS; ++p) {
+        if (!is_active_param[p]) continue;
+        gradient_[p].setZero();
+        if (is_lbfgs) ker_curr_[p].setZero();
+        if (is_kden)  kden_[p].setZero();
+    }
+}
+
 void Inversion::init_iteration() {
     auto& IP = InputParams::IP();
     auto& mpi = Parallel::mpi();
@@ -253,28 +278,15 @@ void Inversion::init_iteration() {
     // Distribute the updated global model to per-rank local slices before fwdsurf().
     distribute_model_para();
 
-    // initialize kernel for current and previous iteration to zero
-    if (IP.inversion().optim_method == OPTIM_LBFGS){
-        if (!gradient_reuse_) {
-            // Fresh start: zero everything
-            for (int p = 0; p < NPARAMS; ++p) {
-                if (is_active_param[p]) {
-                    ker_curr_[p].setZero();
-                    ker_prev_[p].setZero();
-                }
-            }
-        } else {
-            // gradient_ and ker_curr_ are already valid (carried from accepted line search).
-            // Only zero ker_prev_; line_search() will repopulate it via ker_prev_ = ker_curr_.
-            for (int p = 0; p < NPARAMS; ++p)
-                if (is_active_param[p]) ker_prev_[p].setZero();
-        }
-    }
-
-    // Initialize gradient to zero — skip when reusing from accepted line search
+    // Fresh start: zero the accumulators. Skip when reusing: gradient_, ker_curr_
+    // and kden_ are already valid (carried from the accepted line-search step).
     if (!gradient_reuse_) {
-        for (int ipara = 0; ipara < NPARAMS; ++ipara)
-            if (is_active_param[ipara]) gradient_[ipara].setZero();
+        reset_gradient_accumulators();
+    }
+    // line_search() will repopulate ker_prev_ via ker_prev_ = ker_curr_.
+    if (IP.inversion().optim_method == OPTIM_LBFGS) {
+        for (int p = 0; p < NPARAMS; ++p)
+            if (is_active_param[p]) ker_prev_[p].setZero();
     }
     gradient_reuse_ = false;  // consumed; will be set again by line_search on next accept
     mpi.barrier();
@@ -313,36 +325,38 @@ bool Inversion::check_convergence() {
     return break_flag_;
 }
 
-void Inversion::accumulate_smoothed_gradient(
+// Add one data type's raw kernels (before preconditioning and smoothing) to
+// gradient_, and its kernel density to kden_ for every parameter the kernel feeds.
+void Inversion::accumulate_gradient(
     WaveType wt,
     int itype,
     real_t chi,
-    const FieldVec &ker_smooth
+    const SurfGrid &sg
 ) {
     auto &IP = InputParams::IP();
-    const int model_para_type = IP.inversion().model_para_type;
+    const bool is_kden = IP.postproc().is_kden;
     const real_t grad_scale = IP.data().weights[itype] / chi;
-    auto accumulate_grad = [&](int ipara, bool check_active = true) {
-        if (!check_active || is_active_param[ipara]) {
-            gradient_[ipara] += ker_smooth[ipara] * grad_scale;
+    // Same data weighting as store_kernel_density()
+    const real_t den_scale = IP.data().weights[itype];
+
+    // ipara: target slot in gradient_ / kden_; iker: source slot in sg.ker_loc
+    auto add = [&](int ipara, int iker) {
+        if (!is_active_param[ipara] || !sg.is_active_ker(iker)) return;
+        gradient_[ipara] += sg.ker_loc[iker] * grad_scale;
+        if (is_kden) {
+            kden_[ipara] += sg.ker_den_loc * den_scale;
         }
     };
 
-    if (model_para_type == MODEL_RADIAL_ANI) {
-        if (wt == WaveType::RL) {
-            for (int ipara = 0; ipara < 3; ++ipara) {
-                accumulate_grad(ipara, true);
-            }
-        } else if (wt == WaveType::LV) {
-            // Keep previous behavior: gamma term is always accumulated for Love in radial anisotropy.
-            accumulate_grad(NPARAMS - 1, false);
-        }
+    if (IP.inversion().model_para_type == MODEL_RADIAL_ANI && wt == WaveType::LV) {
+        // The Love kernel is d(chi)/d ln(vsh) = d(chi)/d ln(gamma);
+        // its vs part is added by convert_radial_kl().
+        add(NPARAMS - 1, 0);
         return;
     }
 
-    const int ipara_end = (model_para_type == MODEL_AZI_ANI) ? (NPARAMS - 1) : NPARAMS;
-    for (int ipara = 0; ipara < ipara_end; ++ipara) {
-        accumulate_grad(ipara, true);
+    for (int ipara = 0; ipara < NPARAMS - 1; ++ipara) {
+        add(ipara, ipara);
     }
 }
 
@@ -350,6 +364,8 @@ real_t Inversion::run_forward_adjoint(const bool is_calc_adj) {
     auto& IP = InputParams::IP();
     auto& mpi = Parallel::mpi();
 
+    // Accumulates into gradient_, kden_ and ker_curr_: callers zero them first
+    // with reset_gradient_accumulators().
     real_t misfit_total = _0_CR;
     for (auto [wt, tp] : IP.data().active_data) {
         int itype = static_cast<int>(tp);
@@ -396,18 +412,32 @@ real_t Inversion::run_forward_adjoint(const bool is_calc_adj) {
                 }
             }
 
-            // apply preconditioning to the kernels if needed
-            postproc::kernel_precondition(sg);
-
-            // smooth the kernels if needed
-            auto ker_smooth = postproc::kernel_smooth(sg);
-
-            accumulate_smoothed_gradient(wt, itype, chi, ker_smooth);
+            // Sum the raw kernel and its density; preconditioning and smoothing
+            // are applied once per parameter after all data types are in.
+            accumulate_gradient(wt, itype, chi, sg);
         }
         mpi.barrier();
     }
-    if (run_mode == INVERSION_MODE && IP.inversion().model_para_type == MODEL_RADIAL_ANI) {
-        convert_radial_kl();
+    if (run_mode == INVERSION_MODE) {
+        if (IP.inversion().model_para_type == MODEL_RADIAL_ANI) {
+            convert_radial_kl();
+        }
+
+        // Kernel density preconditioner P_k (empty entries when kdensity is off)
+        FieldVec precond = postproc::kernel_density_precond(kden_);
+        if (IP.inversion().optim_method == OPTIM_LBFGS) {
+            // L-BFGS: gradient_ stays the (smoothed) gradient, so the history pairs
+            // y = g_{k+1} - g_k carry no change of P. P_k enters as H0 = gamma * P_k
+            // in lbfgs_direction(); smooth it like the gradient (as SpecFWAT does
+            // with the inverse Hessian).
+            postproc::kernel_smooth(precond, "kernel density preconditioner");
+            precond_ = std::move(precond);
+        } else {
+            postproc::apply_precond(gradient_, precond);
+        }
+
+        // smooth the kernels (linear, so smoothing the sum equals summing the smoothed kernels)
+        postproc::kernel_smooth(gradient_);
         mpi.barrier();
     }
     return misfit_total;
@@ -566,11 +596,13 @@ bool Inversion::line_search() {
 
     FieldVec search_dir(NPARAMS);
     if (iter_ == iter_start_) {
-        // First iteration: use gradient as direction (model_update subtracts it)
+        // First iteration or restart: preconditioned steepest descent P_k g_k
+        // (model_update subtracts it)
         search_dir = gradient_;
+        postproc::apply_precond(search_dir, precond_);
     } else {
         // Compute L-BFGS search direction based on current and previous gradients and model updates
-        search_dir = optimize::lbfgs_direction(iter_);
+        search_dir = optimize::lbfgs_direction(iter_, precond_);
     }
 
     grad_normalization(search_dir);
@@ -600,12 +632,7 @@ bool Inversion::line_search() {
 
         // Reset kernel and gradient accumulators for each independent trial.
         // ker_curr_ must reflect only the current alpha, not a sum over all trials.
-        for (int p = 0; p < NPARAMS; ++p) {
-            if (is_active_param[p]) {
-                ker_curr_[p].setZero();
-                gradient_[p].setZero();
-            }
-        }
+        reset_gradient_accumulators();
 
         // Reset local model slices from the global (pre-line-search) model before
         // each trial step, so sub-iterations are independent of each other.

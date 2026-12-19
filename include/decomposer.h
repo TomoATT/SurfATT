@@ -23,7 +23,7 @@ public:
     Decomposer(const Decomposer&) = delete;
     Decomposer& operator=(const Decomposer&) = delete;
     void prepare_expanded_field(real_t* arr);
-    Tensor3r collect_data(real_t* buf_loc);
+    Tensor3r collect_data(const real_t* buf_loc);
     Tensor3r distribute_data(real_t* buf);
 
     int rank()              const { return rank_; }

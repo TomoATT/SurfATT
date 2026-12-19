@@ -19,14 +19,17 @@ namespace optimize {
 //                 model_{param}_{NNN}  and  grad_{param}_{NNN}
 //               for each completed iteration NNN.
 //               The number of history pairs retained is MAX_LBFGS_STORE.
+//   precond   : local kernel density preconditioner P_k per parameter, used as
+//               the initial inverse Hessian H0 = gamma * P_k. Empty entries
+//               mean no preconditioning (H0 = gamma * I) for that parameter.
 //
 // Returns the search direction (local subdomain per rank, same layout as
 // gradient).  When iter == 0 no history is available and the function
-// returns -gradient (steepest-descent fallback).
+// returns P_k * gradient (preconditioned steepest-descent fallback).
 //
 // All MPI ranks must call this function collectively.
 
-FieldVec lbfgs_direction(const int iter);
+FieldVec lbfgs_direction(const int iter, const FieldVec &precond);
 
 // Compute the angle (in degrees) between the search direction and the negative
 // gradient.  A value near 0° means the direction is close to steepest-descent.

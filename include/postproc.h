@@ -10,12 +10,20 @@
 #include <Eigen/Dense>
 #include <unsupported/Eigen/CXX11/Tensor>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace postproc {
-    void kernel_precondition(SurfGrid& sg);
+    // Kernel density preconditioner for each active parameter, from its own
+    // density: (|density|/max)^(-kdensity_coe), zero below the threshold.
+    // Entries stay empty when kdensity is off or the density is too small.
+    FieldVec kernel_density_precond(const FieldVec &kden);
 
-    FieldVec kernel_smooth(const SurfGrid& sg);
+    // grad[p] *= precond[p] for every non-empty preconditioner entry.
+    void apply_precond(FieldVec &grad, const FieldVec &precond);
+
+    // Smooth each active, non-empty component in place.
+    void kernel_smooth(FieldVec &fields, const std::string &what = "kernels");
 }
 
 class PostProc {

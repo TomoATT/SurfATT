@@ -487,62 +487,70 @@ Tensor3r PostProc::smooth(const Tensor3r &buf, bool is_ani) {
 // ------- namespace postproc functions that are called from inversion.cpp -------
 // -------------------------------------------------------------------------------
 
-void postproc::kernel_precondition(SurfGrid& sg) {
+FieldVec postproc::kernel_density_precond(const FieldVec &kden) {
     auto &IP = InputParams::IP();
     auto &logger = ATTLogger::logger();
     auto &mpi = Parallel::mpi();
 
-    if ( !IP.postproc().is_kden ) return;
+    FieldVec precond(NPARAMS);
+    if ( !IP.postproc().is_kden ) return precond;
 
-    logger.Info("Preconditioning kernels with reference model parameters...", MODULE_POSTPROC);
-    // normalize kernel density by L_inf
-    Eigen::Tensor<real_t, 0, Eigen::RowMajor> L_inf_tensor = sg.ker_den_loc.abs().maximum();
-    real_t L_inf = L_inf_tensor();
-    // Reduce to the global max before the threshold test: testing the rank-local
-    // max would let uncovered ranks return early and mismatch the collectives.
-    mpi.barrier();
-    mpi.max_all_all_inplace(L_inf);
-    if (L_inf < VERYTINY) {
-        logger.Warn("Kernel density is too small, skipping preconditioning.", MODULE_POSTPROC);
-        return;
-    }
+    logger.Info("Computing kernel density preconditioner...", MODULE_POSTPROC);
 
     // Match legacy Fortran: precond = |density|/max, zeroed below threshold,
     // otherwise 1/precond^kdensity_coe
     const real_t precond_thres = static_cast<real_t>(1e-4);
     const real_t coe = IP.postproc().kdensity_coe;
-    Tensor3r ken_den_norm = sg.ker_den_loc.abs() / L_inf;
-    Tensor3r hess_inv = (ken_den_norm >= precond_thres).select(
-            ken_den_norm.pow(-coe),
-            ken_den_norm.constant(_0_CR)
-        );
 
-    // Precondition the kernels by multiplying with the reference model parameters at each surface grid point
-    int nker = NPARAMS - 1;
-    for (int iparam = 0; iparam < nker; ++iparam) {
-        if (sg.is_active_ker(iparam)) {
-            sg.ker_loc[iparam] = sg.ker_loc[iparam] * hess_inv;
+    // Each parameter uses the density of the data that constrain it (diagonal
+    // preconditioner), so the preconditioned gradient stays a descent direction.
+    for (int ipara = 0; ipara < NPARAMS; ++ipara) {
+        if (!is_active_param[ipara]) continue;
+
+        // normalize kernel density by L_inf
+        Eigen::Tensor<real_t, 0, Eigen::RowMajor> L_inf_tensor = kden[ipara].abs().maximum();
+        real_t L_inf = L_inf_tensor();
+        // Reduce to the global max before the threshold test: testing the rank-local
+        // max would let uncovered ranks skip and mismatch the collectives.
+        mpi.max_all_all_inplace(L_inf);
+        if (L_inf < VERYTINY) {
+            logger.Warn(fmt::format(
+                "Kernel density of {} is too small, skipping preconditioning.", pnames[ipara]),
+                MODULE_POSTPROC);
+            continue;
+        }
+
+        Tensor3r ken_den_norm = kden[ipara].abs() / L_inf;
+        precond[ipara] = (ken_den_norm >= precond_thres).select(
+                ken_den_norm.pow(-coe),
+                ken_den_norm.constant(_0_CR)
+            );
+    }
+    return precond;
+}
+
+void postproc::apply_precond(FieldVec &grad, const FieldVec &precond) {
+    for (int ipara = 0; ipara < NPARAMS; ++ipara) {
+        if (is_active_param[ipara] && precond[ipara].size() > 0) {
+            grad[ipara] = grad[ipara] * precond[ipara];
         }
     }
 }
 
-FieldVec postproc::kernel_smooth(const SurfGrid& sg) {
+void postproc::kernel_smooth(FieldVec &fields, const std::string &what) {
     auto &logger = ATTLogger::logger();
     auto &PP = PostProc::PP();
     auto &IP = InputParams::IP();
 
     std::string method_name = (IP.postproc().smooth_method == 0) ? "PDE smoothing" : "multigrid smoothing";
 
-    logger.Info(fmt::format("Regularizing kernels with {}...", method_name), MODULE_POSTPROC);
-    FieldVec ker_loc_smooth(NPARAMS);
-    for (int iparam = 0; iparam < NPARAMS - 1; ++iparam) {
-        if (sg.is_active_ker(iparam)) {
-            const bool is_ani_param = (iparam == 3 || iparam == 4);  // gc, gs
-            ker_loc_smooth[iparam] = PP.smooth(sg.ker_loc[iparam], is_ani_param);
+    logger.Info(fmt::format("Regularizing {} with {}...", what, method_name), MODULE_POSTPROC);
+    for (int ipara = 0; ipara < NPARAMS; ++ipara) {
+        // empty: an inactive parameter, or a preconditioner entry that was skipped
+        if (is_active_param[ipara] && fields[ipara].size() > 0) {
+            const bool is_ani_param = (ipara == 3 || ipara == 4);  // gc, gs
+            fields[ipara] = PP.smooth(fields[ipara], is_ani_param);
         }
     }
-    if (sg.wave_type() == WaveType::LV)
-        ker_loc_smooth[NPARAMS - 1] = ker_loc_smooth[0];
-    return ker_loc_smooth;
 }
 

@@ -429,8 +429,8 @@ void SrcRec::write(const std::string& filepath, const bool is_fwd){
             doc.SetColumn<std::string> (0,  fmt_col(tt,     n_obs_, 6));
         }
         doc.SetColumn<std::string> (1,  staname);
-        doc.SetColumn<std::string> (2,  fmt_col(stla,       n_obs_, 4));
-        doc.SetColumn<std::string> (3,  fmt_col(stlo,       n_obs_, 4));
+        doc.SetColumn<std::string> (2,  fmt_col(stla,       n_obs_, 6));
+        doc.SetColumn<std::string> (3,  fmt_col(stlo,       n_obs_, 6));
         doc.SetColumn<std::string> (4,  evtname);
         doc.SetColumn<std::string> (5,  fmt_col(evla,       n_obs_, 4));
         doc.SetColumn<std::string> (6,  fmt_col(evlo,       n_obs_, 4));

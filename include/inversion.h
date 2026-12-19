@@ -47,13 +47,14 @@ private:
         return instance;
     }
 
-    void accumulate_smoothed_gradient(
+    void accumulate_gradient(
         WaveType wt,
         int itype,
         real_t chi,
-        const FieldVec &ker_smooth
+        const SurfGrid &sg
     );
     real_t run_forward_adjoint(const bool is_calc_adj);
+    void reset_gradient_accumulators();
     void init_iteration();
     void steepest_descent();
     void grad_normalization(FieldVec &grads);
@@ -73,6 +74,13 @@ private:
     Tensor3r model_update_;
     FieldVec ker_curr_, ker_prev_;
     FieldVec gradient_, gradient_prev_;
+    // Kernel density per parameter: summed over the data types that feed that
+    // parameter's gradient, so each parameter is preconditioned by its own coverage.
+    FieldVec kden_;
+    // L-BFGS only: smoothed kernel density preconditioner P_k of the current
+    // gradient_, applied as H0 = gamma * P_k in lbfgs_direction(). Empty entries
+    // when kdensity is off.
+    FieldVec precond_ = FieldVec(NPARAMS);
 
     std::vector<real_t> misfit_ = std::vector<real_t>(InputParams::IP().inversion().niter, _0_CR);
     real_t misfit_trial_ = _0_CR;
@@ -85,7 +93,13 @@ private:
     };
     bool   break_flag_ = false;
 
+    // vsh = vs * gamma, so the Love kernel d(chi)/d ln(gamma) is also a vs term.
+    // Applied to the raw gradient, before preconditioning: vs is then
+    // preconditioned by the Rayleigh + Love density, gamma by the Love density alone.
     inline void convert_radial_kl() {
         gradient_[0] = gradient_[0] + gradient_[5]; // vs kernel
+        if (InputParams::IP().postproc().is_kden) {
+            kden_[0] = kden_[0] + kden_[5];
+        }
     }
 };

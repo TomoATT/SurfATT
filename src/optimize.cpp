@@ -233,9 +233,17 @@ WolfeResult wolfe_condition(const FieldVec &gradient, const FieldVec &ker_next,
 // ---------------------------------------------------------------------------
 // lbfgs_direction
 // ---------------------------------------------------------------------------
-FieldVec lbfgs_direction(int iter) {
+FieldVec lbfgs_direction(int iter, const FieldVec &precond) {
     auto &dcp = Decomposer::DCP();
     auto &mpi = Parallel::mpi();
+
+    // Gather P_k to the main rank, where the two-loop recursion runs.
+    // collect_data is collective; precond entries are empty on all ranks alike.
+    FieldVec precond_global(NPARAMS);
+    for (int p = 0; p < NPARAMS; ++p) {
+        if (is_active_param[p] && precond[p].size() > 0)
+            precond_global[p] = dcp.collect_data(precond[p].data());
+    }
 
     const int hist_size  = std::min(iter, MAX_LBFGS_STORE); // number of (s, y) pairs available
     const int hist_start = iter - hist_size;  // index of the oldest stored pair
@@ -306,18 +314,24 @@ FieldVec lbfgs_direction(int iter) {
                     q[p] = q[p] - alpha[h] * y_hist[h][p];
         }
 
-        // ---- Initial Hessian scaling: γ = (s^T y) / (y^T y) ---------------
+        // ---- Initial inverse Hessian: H₀ = γ P_k, γ = (s^T y) / (y^T y) ----
         // Clamp γ to positive: a negative or zero γ would invert or zero the
         // search direction (causing the 90-degree restart loop).
+        // P_k (kernel density) is diagonal and non-negative, so H_k stays
+        // symmetric positive semi-definite and -H_k g_k stays a descent direction.
         auto r = q; // r ← H₀ q
+        real_t gamma = _1_CR;
         if (hist_size > 0) {
             int last  = hist_size - 1;
             real_t yy = field_dot(y_hist[last], y_hist[last]);
             real_t sy = field_dot(s_hist[last], y_hist[last]);
-            real_t gamma = (sy > _0_CR && yy > _0_CR) ? (sy / yy) : _1_CR;
-            for (int p = 0; p < NPARAMS; ++p)
-                if (is_active_param[p])
-                    r[p] = gamma * r[p];
+            gamma = (sy > _0_CR && yy > _0_CR) ? (sy / yy) : _1_CR;
+        }
+        for (int p = 0; p < NPARAMS; ++p) {
+            if (!is_active_param[p]) continue;
+            r[p] = gamma * r[p];
+            if (precond_global[p].size() > 0)
+                r[p] = r[p] * precond_global[p];
         }
 
         // ---- Second loop (forward: oldest → newest) -------------------------
